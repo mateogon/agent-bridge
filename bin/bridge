@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Local two-party handoffs. Messages are durable, reads never consume them."""
+import argparse
+import json
+import math
+import mmap
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+
+ROOT = Path.home() / ".agent-bridge"
+ROLES = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID"}
+STEPS = {
+    "ACK": ("worker", {"SENT", "REWORK"}),
+    "RUNNING": ("worker", {"ACK", "BLOCKED"}),
+    "BLOCKED": ("worker", {"ACK", "RUNNING"}),
+    "DONE": ("worker", {"RUNNING"}),
+    "REWORK": ("owner", {"DONE"}),
+    "VERIFIED": ("owner", {"DONE"}),
+}
+
+
+def require(ok, reason):
+    if not ok:
+        raise SystemExit(reason)
+
+
+def identity():
+    ids = [(agent, os.environ[key]) for agent, key in ROLES.items() if os.getenv(key)]
+    require(len(ids) == 1, "Expected exactly one live session ID. Check the host environment.")
+    agent, session = ids[0]
+    return agent, str(uuid.UUID(session))
+
+
+def chat_title(text):
+    title = " ".join(text.split())
+    require(0 < len(title) <= 60 and "agent bridge" not in title.lower(),
+            "Pass --title 'Project: topic' (60 characters at most). Name the work, not Agent Bridge.")
+    return title
+
+
+def message():
+    body = sys.stdin.read(65537).strip()
+    require(0 < len(body) <= 65536, "Pass a short nonempty message on stdin.")
+    return body
+
+
+def record(db, job, agent, kind, body):
+    db.execute("INSERT INTO events(job,agent,kind,body) VALUES(?,?,?,?)",
+               (job, agent, kind, body))
+
+
+def snapshot(db, job, agent, session, after):
+    row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
+    require(row and row[agent] == session, "Unknown job or wrong session.")
+    data = dict(row)
+    notice = db.execute("SELECT requested, delivered, received, expires FROM claude_notice WHERE job=?",
+                        (job,)).fetchone()
+    if notice:
+        data["claude_notice"] = dict(notice, listening=notice["expires"] > time.time())
+    query = "SELECT seq,at,agent,kind,body FROM events WHERE job=? AND seq>? ORDER BY seq"
+    data["events"] = [dict(e) for e in db.execute(query, (job, after))]
+    return data
+
+
+def remember_codex_read(db, data):
+    """Only a matching read/wait result counts, never a list or internal snapshot."""
+    seq = max((e["seq"] for e in data["events"] if e["agent"] == "claude"), default=0)
+    if seq and data["project"] == str(Path.cwd()):
+        db.execute("INSERT INTO codex_notice(job,seen) VALUES(?,?) "
+                   "ON CONFLICT(job) DO UPDATE SET seen=max(seen,excluded.seen)",
+                   (data["id"], seq))
+
+
+def codex_queued(thread, job):
+    # A busy chat can read the bridge while a previous pointer is still queued.
+    path = Path.home() / ".codex/queue_1.sqlite"
+    if not path.exists():
+        return False
+    try:
+        queue = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.25)
+        try:
+            return bool(queue.execute("SELECT 1 FROM queued_items WHERE thread_id=? "
+                                      "AND instr(payload_json,?)>0 LIMIT 1",
+                                      (thread, "Agent Bridge " + job + ".")).fetchone())
+        finally:
+            queue.close()
+    except sqlite3.Error:
+        return False  # The bridge reservation still works without Desktop's queue.
+
+
+def codex_busy(thread):
+    """True while the thread runs a turn. Unknown or silent threads count as idle."""
+    paths = list((Path.home() / ".codex/sessions").glob(f"*/*/*/rollout-*-{thread}.jsonl"))
+    # A crashed turn never records its end. Its log just stops growing.
+    if not paths or time.time() - paths[0].stat().st_mtime > 900:
+        return False
+    with paths[0].open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as log:
+        started = log.rfind(b'"payload":{"type":"task_started"')
+        return started >= 0 and all(log.find(b'"payload":{"type":"%s"' % end, started) < 0
+                                    for end in (b"task_complete", b"turn_aborted"))
+
+
+def notice_text(row, state):
+    news = {"DONE": "Claude finished", "BLOCKED": "Claude needs a decision"}
+    # codex_queued matches the "Agent Bridge JOB." part.
+    return (f"{news.get(state, 'Claude has an update')}: "
+            f"{row['title'] or Path(row['project']).name}. Agent Bridge {row['id']}.")
+
+
+def wake_when_idle(job):
+    """Finish this notice in a detached process, so the caller never waits for Codex."""
+    with (ROOT / "state/notify.log").open("a") as log:
+        subprocess.Popen([sys.executable, __file__, "notify", job, "--when-idle"],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+
+
+def notify_codex(db, row, when_idle):
+    require(row["codex"], "Notify requires a paired Codex thread.")
+    require(row["project"] == str(Path.cwd()), "Wrong project.")
+    job = row["id"]
+    seq = next((e["seq"] for e in reversed(row["events"]) if e["agent"] == "claude"), None)
+    require(seq is not None, "Send a job event first.")
+    result = {"id": job, "seq": seq, "state": row["state"]}
+    db.commit()
+    # Give an active wait (one second poll) first refusal. Never hold the writer
+    # lock across a sleep or the external sender.
+    deadline = time.monotonic() + (0 if row["state"] == "SENT" else 1.3)
+    give_up = time.monotonic() + 7200
+    while True:
+        # Scan the log before taking the lock, and before checking what Codex has seen.
+        busy = time.monotonic() < give_up and codex_busy(row["codex"])
+        db.execute("BEGIN IMMEDIATE")
+        status = db.execute("SELECT state FROM jobs WHERE id=?", (job,)).fetchone()[0]
+        result["state"] = status
+        prior = db.execute("SELECT * FROM codex_notice WHERE job=?", (job,)).fetchone()
+        if status in ("VERIFIED", "CANCELLED") or (prior and prior["seen"] >= seq):
+            db.commit()
+            return dict(result, notice="seen" if status not in ("VERIFIED", "CANCELLED") else "closed")
+        if prior and prior["submitted"] > prior["seen"] and prior["expires"] > time.time():
+            db.commit()
+            return dict(result, notice="pending")
+        grace = time.monotonic() < deadline
+        if not grace and not busy:
+            break
+        db.commit()
+        # A pointer queued behind a running turn arrives stale: that turn usually
+        # reads the job by itself. Send it only if the turn ends without reading.
+        if not grace and not when_idle:
+            wake_when_idle(job)
+            return dict(result, notice="waiting")
+        time.sleep(.15 if grace else 2)
+
+    # One pointer wakes the reader for the entire job. A crash before enqueue
+    # must not strand a job indefinitely.
+    db.execute("INSERT INTO codex_notice(job,submitted,expires) VALUES(?,?,?) "
+               "ON CONFLICT(job) DO UPDATE SET submitted=excluded.submitted,expires=excluded.expires",
+               (job, seq, time.time() + 120))
+    db.commit()
+    if codex_queued(row["codex"], job):
+        return dict(result, notice="pending")
+    try:
+        sent = subprocess.run([str(ROOT / "bin/codex-send"), row["codex"], "-"],
+                              input=notice_text(row, status), text=True, stdout=sys.stderr)
+        if sent.returncode == 4:
+            return dict(result, notice="queued")
+        sent.check_returncode()
+    except (OSError, subprocess.CalledProcessError):
+        db.execute("UPDATE codex_notice SET expires=0 WHERE job=? AND submitted=?", (job, seq))
+        raise
+    return dict(result, notice="submitted")
+
+
+def notify_claude(db, row):
+    require(row["claude"], "Notify requires a paired Claude session.")
+    require(row["project"] == str(Path.cwd()), "Wrong project.")
+    # Retrying a notice must not manufacture a new task or duplicate a receipt.
+    seq = next((e["seq"] for e in reversed(row["events"]) if e["agent"] == "codex"), None)
+    require(seq is not None, "Send a job event first.")
+    db.execute("INSERT INTO claude_notice(job,requested) VALUES(?,?) "
+               "ON CONFLICT(job) DO UPDATE SET requested=excluded.requested", (row["id"], seq))
+    notice = db.execute("SELECT * FROM claude_notice WHERE job=?", (row["id"],)).fetchone()
+    status = "queued"
+    if notice["received"] == seq:
+        status = "received"
+    elif notice["delivered"] == seq:
+        status = "delivered"
+    db.commit()
+    return {"id": row["id"], "seq": seq, "notice": status, "state": row["state"],
+            "listening": notice["expires"] > time.time()}
+
+
+def listen(db, job, timeout):
+    """One background Bash command in the bound Claude session, never a new session."""
+    require(math.isfinite(timeout) and 0 <= timeout <= 86400, "Invalid listen timeout.")
+    token = uuid.uuid4().hex
+    deadline = time.monotonic() + timeout
+    # A short renewable lease also covers a crashed or killed Bash command.
+    db.execute("INSERT OR IGNORE INTO claude_notice(job) VALUES(?)", (job,))
+    lease = db.execute("UPDATE claude_notice SET listener=?, expires=? "
+                       "WHERE job=? AND expires<=?", (token, time.time()+15, job, time.time()))
+    require(lease.rowcount == 1, "Claude is already listening for this job.")
+    db.commit()
+    try:
+        while True:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT n.*, j.state FROM claude_notice n JOIN jobs j ON j.id=n.job "
+                             "WHERE job=? AND listener=?", (job, token)).fetchone()
+            require(row, "Listener replaced.")
+            if row["state"] in ("VERIFIED", "CANCELLED"):
+                return {"id": job, "state": row["state"]}
+            if row["requested"] > row["received"]:
+                db.execute("UPDATE claude_notice SET delivered=requested WHERE job=?", (job,))
+                return {"id": job, "seq": row["requested"], "notice": "read this job and confirm receipt"}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(json.dumps({"id": job, "notice": "timed_out"}))
+                sys.exit(2)
+            if row["expires"] < time.time()+10:
+                db.execute("UPDATE claude_notice SET expires=? WHERE job=?", (time.time()+15, job))
+            db.commit()
+            time.sleep(min(1, remaining))
+    finally:
+        db.execute("UPDATE claude_notice SET listener=NULL,expires=0 WHERE job=? AND listener=?",
+                   (job, token))
+        db.commit()
+
+
+def run(args):
+    agent, session = identity()
+    other = "claude" if agent == "codex" else "codex"
+    os.umask(0o077)
+    state = ROOT / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(state / "bridge.sqlite3", timeout=10, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS jobs(
+          id TEXT PRIMARY KEY, project TEXT, owner TEXT, codex TEXT, claude TEXT, state TEXT);
+        CREATE TABLE IF NOT EXISTS events(
+          seq INTEGER PRIMARY KEY, job TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP,
+          agent TEXT, kind TEXT, body TEXT);
+        CREATE TABLE IF NOT EXISTS desktop(
+          slot INTEGER PRIMARY KEY CHECK(slot=1), job TEXT, session TEXT, expires INTEGER);
+        CREATE TABLE IF NOT EXISTS codex_notice(
+          job TEXT PRIMARY KEY, seen INTEGER DEFAULT 0, submitted INTEGER DEFAULT 0,
+          expires REAL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS claude_notice(
+          job TEXT PRIMARY KEY, listener TEXT, expires REAL DEFAULT 0,
+          requested INTEGER DEFAULT 0, delivered INTEGER DEFAULT 0, received INTEGER DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS job_events ON events(job,seq);
+    """)
+    if "title" not in [c["name"] for c in db.execute("PRAGMA table_info(jobs)")]:
+        try:
+            db.execute("ALTER TABLE jobs ADD COLUMN title TEXT")
+        except sqlite3.OperationalError as error:  # Another process added it first.
+            require("duplicate column" in str(error), str(error))
+    cmd = args.command
+    if cmd == "whoami":
+        return {"agent": agent, "session": session, "cwd": str(Path.cwd())}
+    if cmd == "list":
+        rows = db.execute(f"SELECT * FROM jobs WHERE {agent}=? ORDER BY rowid DESC", (session,))
+        return [dict(r) for r in rows]
+
+    job = getattr(args, "job", None)
+    if job:
+        require(uuid.UUID(job).hex == job, "Expected the exact job ID.")
+    if cmd in ("read", "wait"):
+        deadline = time.monotonic() + getattr(args, "timeout", 0)
+        while True:
+            db.execute("BEGIN")
+            data = snapshot(db, job, agent, session, args.after)
+            db.commit()
+            if cmd == "read" or data["events"] or data["state"] in ("VERIFIED", "CANCELLED"):
+                if agent == "codex":
+                    remember_codex_read(db, data)
+                return data
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(json.dumps(data, ensure_ascii=False))
+                sys.exit(2)
+            time.sleep(min(1, remaining))
+
+    title = chat_title(args.title) if cmd == "start" else None
+    body = message() if cmd in ("start", "send") else ""
+    db.execute("BEGIN IMMEDIATE")
+    if cmd == "start":
+        job = uuid.uuid4().hex
+        peer = str(uuid.UUID(args.peer)) if args.peer else None
+        ids = {agent: session, other: peer}
+        db.execute("INSERT INTO jobs(id,project,owner,codex,claude,state,title) VALUES(?,?,?,?,?,?,?)",
+                   (job, str(Path.cwd()), agent, ids["codex"], ids["claude"],
+                    "SENT" if peer else "PAIRING", title))
+        record(db, job, agent, "SENT", body)
+    elif cmd == "join":
+        row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
+        require(row and row["owner"] != agent and row["state"] == "PAIRING"
+                and row["project"] == str(Path.cwd()), "Wrong project, role or closed invitation.")
+        # The requester must confirm this ID before the candidate can read the handoff.
+        if not db.execute("SELECT 1 FROM events WHERE job=? AND kind='JOIN' AND body=?",
+                          (job, session)).fetchone():
+            record(db, job, agent, "JOIN", session)
+        db.commit()
+        candidate = {"job": job, "candidate": session, "state": "PAIRING",
+                     "title": row["title"]}
+        if not args.wait:
+            return candidate
+        print(json.dumps(candidate), file=sys.stderr, flush=True)
+        deadline = time.monotonic() + args.wait
+        while True:
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
+            if row["state"] != "PAIRING":
+                require(row[agent] == session, "Invitation closed without binding this session.")
+                return snapshot(db, job, agent, session, 0)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                sys.exit(2)
+            time.sleep(min(1, remaining))
+    else:
+        row = snapshot(db, job, agent, session, 0)
+        role = "owner" if row["owner"] == agent else "worker"
+        status = row["state"]
+        require(status not in ("VERIFIED", "CANCELLED"), "Job closed.")
+        if cmd == "notify" and agent == "codex":
+            return notify_claude(db, row)
+        if cmd in ("listen", "received"):
+            require(agent == "claude" and row["codex"], "Expected a paired Claude session.")
+            require(row["project"] == str(Path.cwd()), "Wrong project.")
+            if cmd == "listen":
+                return listen(db, job, args.timeout)
+            notice = row.get("claude_notice")
+            require(notice and args.seq > 0 and args.seq == notice["delivered"],
+                    "No matching delivery for this job.")
+            if args.seq > notice["received"]:
+                db.execute("UPDATE claude_notice SET received=? WHERE job=?", (args.seq, job))
+                record(db, job, agent, "RECEIVED", str(args.seq))
+            db.commit()
+            return {"id": job, "seq": args.seq, "notice": "received", "state": status}
+        if cmd in ("reserve", "release"):
+            require(agent == "codex" and role == "owner", "Expected the Codex coordinator.")
+            now = int(time.time())
+            db.execute("DELETE FROM desktop WHERE expires<=?", (now,))
+            lease = db.execute("SELECT * FROM desktop").fetchone()
+            require(not lease or (lease["job"], lease["session"]) == (job, session),
+                    "Claude Desktop is reserved. Wait, then recheck the target.")
+            if cmd == "reserve":
+                db.execute("INSERT OR REPLACE INTO desktop VALUES(1,?,?,?)", (job, session, now + 120))
+            else:
+                db.execute("DELETE FROM desktop")
+            db.commit()
+            return {"job": job, "reserved_until_unix": now + 120 if cmd == "reserve" else None}
+        if cmd == "bind":
+            peer = str(uuid.UUID(args.peer))
+            require(role == "owner" and status == "PAIRING" and any(
+                e["kind"] == "JOIN" and e["body"] == peer for e in row["events"]),
+                "Expected a pending candidate.")
+            db.execute(f"UPDATE jobs SET {other}=?, state='SENT' WHERE id=?", (peer, job))
+            record(db, job, agent, "BOUND", peer)
+        elif cmd == "send":
+            kind = args.kind
+            if kind == "CANCELLED":
+                require(role == "owner", "Only the coordinator can cancel.")
+            elif kind == "NOTE":
+                require(status != "PAIRING", "Finish pairing first.")
+            else:
+                who, states = STEPS[kind]
+                require(role == who and status in states, f"Invalid {role} transition {status} -> {kind}")
+            if kind != "NOTE":
+                db.execute("UPDATE jobs SET state=? WHERE id=?", (kind, job))
+            record(db, job, agent, kind, body)
+            if kind in ("VERIFIED", "CANCELLED"):
+                db.execute("DELETE FROM desktop WHERE job=?", (job,))
+        elif cmd == "notify":
+            return notify_codex(db, row, args.when_idle)
+    result = snapshot(db, job, agent, session, 0)
+    db.commit()
+    events = result.pop("events")
+    result["sent_seq"] = events[-1]["seq"]
+    if cmd == "start":
+        # Claude Desktop names a new chat after its first message, so the work goes first.
+        result["invitation"] = (f"{title}\n\nAgent Bridge {job}. Use the agent-bridge skill. "
+                                f"Run ~/.agent-bridge/bin/bridge {'read' if peer else 'join'} {job}"
+                                + ("" if peer else f" --wait 180 in background. Show your bridge whoami UUID immediately. Name this chat: {title}"))
+    return result
+
+
+def parse():
+    p = argparse.ArgumentParser(description=__doc__)
+    actions = p.add_subparsers(dest="command", required=True)
+    actions.add_parser("whoami", help="verify host session and working directory")
+    actions.add_parser("list", help="show my jobs")
+    start = actions.add_parser("start", help="read handoff from stdin in project root")
+    start.add_argument("--peer")
+    start.add_argument("--title", required=True, help="'Project: topic', shown as the Claude chat name")
+    for name in ("read", "wait", "join", "bind", "send", "notify", "listen", "received",
+                 "reserve", "release"):
+        cmd = actions.add_parser(name)
+        cmd.add_argument("job")
+        if name in ("read", "wait"):
+            cmd.add_argument("--after", type=int, default=0, required=name == "wait")
+        if name == "wait":
+            cmd.add_argument("--timeout", type=float, default=300)
+        if name == "listen":
+            cmd.add_argument("--timeout", type=float, default=1800)
+        if name == "notify":
+            cmd.add_argument("--when-idle", action="store_true", help=argparse.SUPPRESS)
+        if name == "received":
+            cmd.add_argument("--seq", type=int, required=True)
+        if name == "join":
+            cmd.add_argument("--wait", type=float, default=0, help="seconds to await binding")
+        if name == "bind":
+            cmd.add_argument("peer")
+        if name == "send":
+            cmd.add_argument("kind", choices=[*STEPS, "NOTE", "CANCELLED"])
+    return p.parse_args()
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(run(parse()), ensure_ascii=False))
+    except (ValueError, sqlite3.Error, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

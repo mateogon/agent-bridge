@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Send a message to a Codex Desktop thread (shows in the app as a user message;
+# runs now if the thread is idle, otherwise after the current turn).
+# Usage: codex-send <thread-uuid> <message-file|->
+#
+# `codex queue` only stores the message. The Desktop app runs it at once for a
+# loaded thread, and after the current turn for a busy one. An idle thread that
+# the app has not loaded needs the deep link codex://threads/<id>, which can bring
+# the app to the front, so focus then goes back to the app that had it.
+# CODEX_BIN selects another Codex binary. CODEX_SEND_NO_OPEN=1 never opens the app.
+set -euo pipefail
+APP=/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex
+CODEX=${CODEX_BIN:-$APP}
+[ -x "$CODEX" ] || CODEX=$(command -v codex) || { echo "Codex not found. Set CODEX_BIN." >&2; exit 1; }
+thread=$1; message=$(cat "${2:--}")
+"$CODEX" queue --thread "$thread" --message "$message"
+
+queued() {
+  sqlite3 -readonly ~/.codex/queue_1.sqlite \
+    "select count(*) from queued_items where thread_id='$thread'" 2>/dev/null || echo "?"
+}
+wait_delivered() {  # $1 = seconds
+  for _ in $(seq 1 $(($1 / 5))); do
+    sleep 5
+    [ "$(queued)" = 0 ] && return 0
+  done
+  return 1
+}
+
+if wait_delivered 10; then echo "Delivered to $thread."; exit 0; fi
+if ~/.agent-bridge/bin/codex-status "$thread" --chars 0 | grep -q '^state: busy'; then
+  echo "Queued for $thread: the thread is busy; it runs after the current turn."
+  exit 0
+fi
+if [ "${CODEX_SEND_NO_OPEN:-}" = 1 ] || [ "$(uname)" != Darwin ]; then echo "Queued for $thread (not opened)." >&2; exit 4; fi
+
+# Idle and not loaded: open it, then return focus to whatever app had it.
+front=$(osascript -e 'tell application "System Events" to get bundle identifier of first process whose frontmost is true' 2>/dev/null || true)
+open -g "codex://threads/$thread"
+sleep 1
+[ -n "$front" ] && osascript -e "tell application id \"$front\" to activate" >/dev/null 2>&1 || true
+if wait_delivered 50; then echo "Delivered to $thread (opened in the app)."; exit 0; fi
+echo "Still queued for $thread after opening it. Check codex-status and the Codex app." >&2
+exit 4

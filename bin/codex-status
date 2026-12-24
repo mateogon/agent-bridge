@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Print a Codex thread's state: busy or idle, last user message, last reply.
+Usage: codex-status <thread-uuid> [--chars N]"""
+import glob, json, os, sys
+thread = sys.argv[1]
+chars = int(sys.argv[sys.argv.index('--chars') + 1]) if '--chars' in sys.argv else 1500
+paths = glob.glob(os.path.expanduser(f'~/.codex/sessions/*/*/*/rollout-*-{thread}.jsonl'))
+if not paths:
+    sys.exit(f'no rollout for thread {thread}')
+state, user, reply, last_ts = 'idle', None, None, ''
+for line in open(paths[0]):
+    row = json.loads(line)
+    payload = row.get('payload', {})
+    kind = payload.get('type')
+    last_ts = row.get('timestamp', last_ts)
+    if kind == 'task_started':
+        state = 'busy'
+    elif kind == 'task_complete':
+        state = 'idle'
+    elif kind == 'message' and payload.get('role') in ('user', 'assistant'):
+        text = ''.join(c.get('text', '') for c in payload.get('content', []) if isinstance(c, dict))
+        if payload['role'] == 'user' and not text.startswith('<'):
+            user = (row['timestamp'], text)
+        elif payload['role'] == 'assistant':
+            reply = (row['timestamp'], text)
+print(f'state: {state} (last event {last_ts})')
+if user: print(f'\n--- last user message {user[0]}\n{user[1][:chars]}')
+if reply: print(f'\n--- last reply {reply[0]}\n{reply[1][:chars]}')

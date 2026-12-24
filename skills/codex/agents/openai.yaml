@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Bridge"
+  short_description: "Coordinate bidirectional jobs with Claude Code"
+  default_prompt: "Use $agent-bridge to report to or ask Claude Code."
